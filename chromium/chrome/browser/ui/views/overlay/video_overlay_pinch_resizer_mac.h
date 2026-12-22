@@ -7,11 +7,8 @@
 
 #import <Cocoa/Cocoa.h>
 
-#include <optional>
-
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
-#include "chrome/browser/ui/views/overlay/video_overlay_pinch_geometry.h"
 #include "ui/gfx/geometry/rect.h"
 
 class VideoOverlayWindowViews;
@@ -30,12 +27,6 @@ class VideoOverlayPinchResizer {
   ~VideoOverlayPinchResizer();
 
  private:
-  struct Pinch {
-    gfx::Rect start_bounds;
-    gfx::Rect work_area;
-    double scale = 1;
-  };
-
   // Listens for pinches that the window server sends to other apps.
   void StartBackgroundMonitor();
   void OnBackgroundEventsAvailable();
@@ -45,16 +36,18 @@ class VideoOverlayPinchResizer {
 
   bool CanStartPinch() const;
 
-  // Everything but where the pinch began may change along the way.
-  PinchGeometry GetGeometry(const Pinch& pinch) const;
-
   const raw_ptr<VideoOverlayWindowViews> overlay_window_;
-
-  // The current pinch, or the last one if `is_pinching_` is false.
-  std::optional<Pinch> pinch_;
 
   // Whether the user is pinching over the window.
   bool is_pinching_ = false;
+
+  // Where the pinch began, how much it has scaled the window since, and where
+  // that left the window. The next pinch carries on from there if the window
+  // hasn't been moved or resized in between.
+  gfx::Rect start_bounds_;
+  gfx::Rect work_area_;
+  double scale_ = 1;
+  gfx::Rect pinched_bounds_;
 
   id __strong local_monitor_ = nil;
 
