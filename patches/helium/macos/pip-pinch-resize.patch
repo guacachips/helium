@@ -1,0 +1,65 @@
+--- a/chrome/browser/ui/views/overlay/BUILD.gn
++++ b/chrome/browser/ui/views/overlay/BUILD.gn
+@@ -88,6 +88,12 @@ source_set("impl") {
+     sources += [ "video_overlay_window_native_widget_mac.mm" ]
+     deps += [ "//components/remote_cocoa/common:mojo" ]
+     frameworks = [ "Cocoa.framework" ]
++
++    sources += [
++      "video_overlay_pinch_resizer_mac.h",
++      "video_overlay_pinch_resizer_mac.mm",
++    ]
++    deps += [ "//components/remote_cocoa/app_shim" ]
+   }
+ 
+   if (is_win) {
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
+@@ -5,8 +5,11 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_OVERLAY_VIDEO_OVERLAY_WINDOW_NATIVE_WIDGET_MAC_H_
+ #define CHROME_BROWSER_UI_VIEWS_OVERLAY_VIDEO_OVERLAY_WINDOW_NATIVE_WIDGET_MAC_H_
+ 
++#include <memory>
++
+ #include "ui/views/widget/native_widget_mac.h"
+ 
++class VideoOverlayPinchResizer;
+ class VideoOverlayWindowViews;
+ 
+ // This NativeWidget allows VideoOverlayWindowViews to have default Mac window
+@@ -26,6 +29,11 @@ class VideoOverlayWindowNativeWidgetMac : public views
+   void PopulateCreateWindowParams(
+       const views::Widget::InitParams& widget_params,
+       remote_cocoa::mojom::CreateWindowParams* params) override;
++  void OnWindowInitialized() override;
++  void OnWindowDestroying(gfx::NativeWindow window) override;
++
++ private:
++  std::unique_ptr<VideoOverlayPinchResizer> pinch_resizer_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_OVERLAY_VIDEO_OVERLAY_WINDOW_NATIVE_WIDGET_MAC_H_
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
+@@ -6,6 +6,7 @@
+ 
+ #import <Cocoa/Cocoa.h>
+ 
++#import "chrome/browser/ui/views/overlay/video_overlay_pinch_resizer_mac.h"
+ #include "chrome/browser/ui/views/overlay/video_overlay_window_views.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
+ 
+@@ -22,3 +23,13 @@ void VideoOverlayWindowNativeWidgetMac::PopulateCreate
+   params->window_class = remote_cocoa::mojom::WindowClass::kFrameless;
+   params->style_mask = NSWindowStyleMaskFullSizeContentView;
+ }
++
++void VideoOverlayWindowNativeWidgetMac::OnWindowInitialized() {
++  pinch_resizer_ = std::make_unique<VideoOverlayPinchResizer>(
++      static_cast<VideoOverlayWindowViews*>(GetWidget()));
++}
++
++void VideoOverlayWindowNativeWidgetMac::OnWindowDestroying(
++    gfx::NativeWindow window) {
++  pinch_resizer_.reset();
++}
