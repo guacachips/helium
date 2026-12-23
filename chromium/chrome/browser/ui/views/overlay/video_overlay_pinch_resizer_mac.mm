@@ -5,6 +5,7 @@
 #import "chrome/browser/ui/views/overlay/video_overlay_pinch_resizer_mac.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "base/apple/scoped_cftyperef.h"
 #include "base/logging.h"
@@ -38,6 +39,14 @@ constexpr uint64_t kZoomGestureSubmask = 1 << 8;
 
 // Scroll events are made for pages. This lets one slide cross the screen.
 constexpr float kMoveSpeed = 1.5;
+
+// Momentum events come at once after a slide, and then with every frame. After
+// a longer pause, they're from a slide over something else.
+constexpr NSTimeInterval kMaxMomentumPause = 0.25;
+
+// The system's momentum is made for long pages. This fades it out sooner: every
+// 0.2 seconds, its speed drops to about a third of what it would be.
+constexpr NSTimeInterval kGlideTime = 0.2;
 
 // Returns the bounds of the window once a pinch that began at `start_bounds`
 // has scaled it by `scale`. All coordinates are in screen DIPs, with the origin
@@ -205,6 +214,7 @@ bool VideoOverlayPinchResizer::HandleMagnifyEvent(NSEvent* event) {
   if (event.phase == NSEventPhaseBegan) {
     is_pinching_ = !is_moving_ && CanStartGesture();
     if (is_pinching_) {
+      glide_deadline_ = 0;
       const gfx::Rect bounds = overlay_window_->GetWindowBoundsInScreen();
       const gfx::Rect work_area = overlay_window_->GetWorkAreaBoundsInScreen();
       // Growing the window can bring it closer to another corner, and starting
@@ -247,33 +257,55 @@ bool VideoOverlayPinchResizer::HandleScrollEvent(NSEvent* event) {
       moved_bounds_ = gfx::RectF(bounds);
       move_area_ = gfx::RectF(gfx::UnionRects(
           overlay_window_->GetWorkAreaBoundsInScreen(), bounds));
-      pointer_offset_ =
-          gfx::ScreenPointFromNSPoint(NSEvent.mouseLocation) - bounds.origin();
     }
   }
-  // Mouse wheels and the momentum after a slide have no phase.
-  if (!is_moving_ || event.phase == NSEventPhaseNone) {
+  const bool is_gliding = event.momentumPhase &&
+                          event.timestamp < glide_deadline_ &&
+                          !NSEvent.pressedMouseButtons;
+  // Mouse wheels and momentum events have no phase. Any event that isn't part
+  // of the slide ends its glide.
+  if (!is_gliding && (!is_moving_ || event.phase == NSEventPhaseNone)) {
+    glide_deadline_ = 0;
     return false;
   }
+  glide_deadline_ = event.timestamp + kMaxMomentumPause;
   if (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
     is_moving_ = false;
+    slide_end_ = event.timestamp;
   }
 
+  const gfx::Point origin = gfx::ToRoundedPoint(moved_bounds_.origin());
+  // Only fingers on the trackpad hold the pointer still. If it's moved during
+  // the glide, take it along from there instead of pulling it back.
+  if (is_gliding || event.phase == NSEventPhaseBegan) {
+    pointer_offset_ =
+        gfx::ScreenPointFromNSPoint(NSEvent.mouseLocation) - origin;
+  }
   // The video may have changed its shape along the way.
   moved_bounds_.set_size(
       gfx::SizeF(overlay_window_->GetWindowBoundsInScreen().size()));
+  const double fade =
+      is_gliding ? std::exp((slide_end_ - event.timestamp) / kGlideTime) : 1;
   const gfx::Rect bounds = GetMovedBounds(
       moved_bounds_, move_area_,
       gfx::ScaleVector2d(
           gfx::Vector2dF(event.scrollingDeltaX, event.scrollingDeltaY),
-          kMoveSpeed),
+          kMoveSpeed * fade),
       event.directionInvertedFromDevice);
+  if (bounds.origin() == origin) {
+    return true;
+  }
 
   // Take the pointer along. Otherwise the window slides away from under it, and
-  // the rest of the slide scrolls whatever is behind.
-  CGWarpMouseCursorPosition((bounds.origin() + pointer_offset_).ToCGPoint());
-  // Without this, the pointer ignores the trackpad for a moment after a warp.
-  CGAssociateMouseAndMouseCursorPosition(true);
+  // the rest of the slide scrolls whatever is behind. Leave it alone once it
+  // was moved off the video during the glide.
+  if (!is_gliding ||
+      gfx::Rect(bounds.size())
+          .Contains(gfx::PointAtOffsetFromOrigin(pointer_offset_))) {
+    CGWarpMouseCursorPosition((bounds.origin() + pointer_offset_).ToCGPoint());
+    // Without this, the pointer ignores the trackpad for a moment after a warp.
+    CGAssociateMouseAndMouseCursorPosition(true);
+  }
 
   SetWindowBounds(bounds);
   return true;

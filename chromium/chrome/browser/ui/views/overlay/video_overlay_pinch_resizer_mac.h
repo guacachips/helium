@@ -36,7 +36,8 @@ class VideoOverlayPinchResizer {
   // Returns whether `event` is part of a pinch over the window.
   bool HandleMagnifyEvent(NSEvent* event);
 
-  // Returns whether `event` is part of a two-finger slide over the window.
+  // Returns whether `event` is part of a two-finger slide over the window, or
+  // of the momentum after it.
   bool HandleScrollEvent(NSEvent* event);
 
   bool CanStartGesture() const;
@@ -65,6 +66,12 @@ class VideoOverlayPinchResizer {
   gfx::RectF moved_bounds_;
   gfx::RectF move_area_;
   gfx::Vector2d pointer_offset_;
+
+  // Until when momentum events belong to the slide, or 0.
+  NSTimeInterval glide_deadline_ = 0;
+
+  // When the fingers were lifted.
+  NSTimeInterval slide_end_ = 0;
 
   id __strong local_monitor_ = nil;
 
