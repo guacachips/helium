@@ -11,6 +11,8 @@
 #include "base/numerics/safe_conversions.h"
 #include "chrome/browser/ui/views/overlay/video_overlay_window_views.h"
 #import "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
+#include "ui/gfx/geometry/point_conversions.h"
+#include "ui/gfx/geometry/size_conversions.h"
 #import "ui/gfx/mac/coordinate_conversion.h"
 
 // Undocumented CoreGraphics functions. AppKit's global event monitors are built
@@ -33,6 +35,9 @@ namespace {
 
 // The bit for kIOHIDEventTypeZoom, so that no other gestures are received.
 constexpr uint64_t kZoomGestureSubmask = 1 << 8;
+
+// Scroll events are made for pages. This lets one slide cross the screen.
+constexpr float kMoveSpeed = 1.5;
 
 // Returns the bounds of the window once a pinch that began at `start_bounds`
 // has scaled it by `scale`. All coordinates are in screen DIPs, with the origin
@@ -88,6 +93,19 @@ gfx::Rect GetPinchedBounds(const gfx::Rect& start_bounds,
   return bounds;
 }
 
+// Moves `bounds` by the `delta` of a scroll event, following the fingers, and
+// keeps it within `area`. Returns the result in whole DIPs. `bounds` itself
+// isn't rounded, so that slow slides don't lose any movement.
+gfx::Rect GetMovedBounds(gfx::RectF& bounds,
+                         const gfx::RectF& area,
+                         const gfx::Vector2dF& delta,
+                         bool inverted_from_device) {
+  bounds.Offset(inverted_from_device ? delta : -delta);
+  bounds.AdjustToFit(area);
+  return gfx::Rect(gfx::ToRoundedPoint(bounds.origin()),
+                   gfx::ToRoundedSize(bounds.size()));
+}
+
 }  // namespace
 
 VideoOverlayPinchResizer::VideoOverlayPinchResizer(
@@ -95,8 +113,16 @@ VideoOverlayPinchResizer::VideoOverlayPinchResizer(
     : overlay_window_(overlay_window) {
   auto weak_this = weak_factory_.GetWeakPtr();
   local_monitor_ = [NSEvent
-      addLocalMonitorForEventsMatchingMask:NSEventMaskMagnify
+      addLocalMonitorForEventsMatchingMask:NSEventMaskMagnify |
+                                           NSEventMaskScrollWheel
                                    handler:^NSEvent*(NSEvent* event) {
+                                     if (weak_this &&
+                                         event.type == NSEventTypeScrollWheel) {
+                                       return weak_this->HandleScrollEvent(
+                                                  event)
+                                                  ? nil
+                                                  : event;
+                                     }
                                      // While the app is inactive, the
                                      // background monitor sees all pinches.
                                      if (!weak_this || !NSApp.active) {
@@ -177,7 +203,7 @@ void VideoOverlayPinchResizer::OnBackgroundEventsAvailable() {
 
 bool VideoOverlayPinchResizer::HandleMagnifyEvent(NSEvent* event) {
   if (event.phase == NSEventPhaseBegan) {
-    is_pinching_ = CanStartPinch();
+    is_pinching_ = !is_moving_ && CanStartGesture();
     if (is_pinching_) {
       const gfx::Rect bounds = overlay_window_->GetWindowBoundsInScreen();
       const gfx::Rect work_area = overlay_window_->GetWorkAreaBoundsInScreen();
@@ -206,17 +232,63 @@ bool VideoOverlayPinchResizer::HandleMagnifyEvent(NSEvent* event) {
     is_pinching_ = false;
   }
 
-  // Resize like a drag of the window's edge does: once the compositor has a
-  // frame of the new size, and skipping sizes that it can't keep up with.
-  // This may delete `this`.
-  if (auto* bridge = remote_cocoa::NativeWidgetNSWindowBridge::GetFromNSWindow(
-          overlay_window_->GetNativeWindow().GetNativeNSWindow())) {
-    bridge->OnLiveResizeToFrame(gfx::ScreenRectToNSRect(pinched_bounds_));
-  }
+  SetWindowBounds(pinched_bounds_);
   return true;
 }
 
-bool VideoOverlayPinchResizer::CanStartPinch() const {
+bool VideoOverlayPinchResizer::HandleScrollEvent(NSEvent* event) {
+  // Resting fingers "may begin" to slide or pinch. That also ends a slide whose
+  // own end went elsewhere.
+  if (event.phase & (NSEventPhaseMayBegin | NSEventPhaseBegan)) {
+    is_moving_ =
+        event.phase == NSEventPhaseBegan && !is_pinching_ && CanStartGesture();
+    if (is_moving_) {
+      const gfx::Rect bounds = overlay_window_->GetWindowBoundsInScreen();
+      moved_bounds_ = gfx::RectF(bounds);
+      move_area_ = gfx::RectF(gfx::UnionRects(
+          overlay_window_->GetWorkAreaBoundsInScreen(), bounds));
+      pointer_offset_ =
+          gfx::ScreenPointFromNSPoint(NSEvent.mouseLocation) - bounds.origin();
+    }
+  }
+  // Mouse wheels and the momentum after a slide have no phase.
+  if (!is_moving_ || event.phase == NSEventPhaseNone) {
+    return false;
+  }
+  if (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
+    is_moving_ = false;
+  }
+
+  // The video may have changed its shape along the way.
+  moved_bounds_.set_size(
+      gfx::SizeF(overlay_window_->GetWindowBoundsInScreen().size()));
+  const gfx::Rect bounds = GetMovedBounds(
+      moved_bounds_, move_area_,
+      gfx::ScaleVector2d(
+          gfx::Vector2dF(event.scrollingDeltaX, event.scrollingDeltaY),
+          kMoveSpeed),
+      event.directionInvertedFromDevice);
+
+  // Take the pointer along. Otherwise the window slides away from under it, and
+  // the rest of the slide scrolls whatever is behind.
+  CGWarpMouseCursorPosition((bounds.origin() + pointer_offset_).ToCGPoint());
+  // Without this, the pointer ignores the trackpad for a moment after a warp.
+  CGAssociateMouseAndMouseCursorPosition(true);
+
+  SetWindowBounds(bounds);
+  return true;
+}
+
+void VideoOverlayPinchResizer::SetWindowBounds(const gfx::Rect& bounds) {
+  // Resize like a drag of the window's edge does: once the compositor has a
+  // frame of the new size, and skipping sizes that it can't keep up with.
+  if (auto* bridge = remote_cocoa::NativeWidgetNSWindowBridge::GetFromNSWindow(
+          overlay_window_->GetNativeWindow().GetNativeNSWindow())) {
+    bridge->OnLiveResizeToFrame(gfx::ScreenRectToNSRect(bounds));
+  }
+}
+
+bool VideoOverlayPinchResizer::CanStartGesture() const {
   // Don't interfere with the window being dragged.
   if (NSEvent.pressedMouseButtons) {
     return false;
